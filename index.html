@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
-<link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
   <head>
+<link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -1184,17 +1184,48 @@ async function buildFullBackup(month){
 }
 backupJSON=async function(){try{showToast('正在打包账目与票据…');downloadJSON(await buildFullBackup(),'完整记账备份_'+dayKey(Date.now())+'.json');showToast('完整备份已下载');}catch(e){alert(e.message);}};
 const backupButton=document.querySelector('[onclick="backupJSON()"]');if(backupButton)backupButton.textContent='💾 完整备份（含票据）';
-function validateCategoryList(items){if(!Array.isArray(items)||!items.length)throw Error('分类列表无效');const ids=new Set(),names=new Set();return items.map(c=>{if(!c||typeof c.id!=='string'||!/^[a-zA-Z0-9_-]+$/.test(c.id)||typeof c.name!=='string'||!c.name.trim()||c.name.length>30||ids.has(c.id)||names.has(c.name))throw Error('分类格式或名称无效');ids.add(c.id);names.add(c.name);return {id:c.id,name:c.name,icon:typeof c.icon==='string'?c.icon.slice(0,12):'📁',hidden:!!c.hidden,purposes:validatePurposes(c.purposes)};});}
+function validateCategoryList(items){
+ if(!Array.isArray(items)||!items.length)throw Error('分类列表无效');
+ const ids=new Set();
+ return items.map(c=>{
+  // 历史隐藏分类可以与现有分类同名，账目通过 ID 而非名称关联。
+  if(!c||typeof c.id!=='string'||!/^[a-zA-Z0-9_-]+$/.test(c.id)||typeof c.name!=='string'||!c.name.trim()||c.name.length>30)throw Error('分类格式或名称无效');
+  if(ids.has(c.id))throw Error('备份中存在重复的分类 ID，未导入任何账目');
+  ids.add(c.id);
+  return {id:c.id,name:c.name,icon:typeof c.icon==='string'?c.icon.slice(0,12):'📁',hidden:!!c.hidden,purposes:validatePurposes(c.purposes)};
+ });
+}
 function validatedBudgets(value,categories){const result={};if(value==null)return result;if(typeof value!=='object'||Array.isArray(value))throw Error('预算格式无效');for(const [month,b] of Object.entries(value)){if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)||!b||typeof b!=='object')throw Error('预算月份无效');const next={};for(const [key,v] of Object.entries(b)){if(key!=='total'&&!categories.some(c=>c.id===key))throw Error('预算分类不存在');if(!Number.isFinite(v)||v<0||!Number.isSafeInteger(cents(v)))throw Error('预算金额无效');next[key]=v;}result[month]=next;}return result;}
 async function importFullData(data,mode){
  if(mode==='replace'&&(data?.backupScope==='period'||Object.hasOwn(data??{},'period')))throw Error('这是单账期备份，只能用「合并导入」，不能覆盖整个账本。');
  const input=Array.isArray(data)?data:data?.rows;if(!Array.isArray(input))throw Error('备份缺少账目数组');
  const importedCats=data.categories?{expense:validateCategoryList(data.categories.expense),income:validateCategoryList(data.categories.income)}:categorySettings();
- const oldCats=JSON.parse(JSON.stringify(categorySettings())),idMap=new Map(),purposeMap=new Map(),cats={expense:[],income:[]};
- for(const type of ['expense','income']){cats[type]=mode==='replace'?importedCats[type].map(c=>({...c})):oldCats[type].map(c=>({...c}));if(mode!=='replace')importedCats[type].forEach(c=>{let target=cats[type].find(x=>x.name===c.name);if(!target){target={...c,id:cats[type].some(x=>x.id===c.id)?'c_'+crypto.randomUUID():c.id,purposes:[]};cats[type].push(target);}idMap.set(c.id,target.id);target.purposes=target.purposes||[];(c.purposes||[]).forEach(p=>{let existing=target.purposes.find(x=>x.name===p.name);if(!existing){existing={...p,id:target.purposes.some(x=>x.id===p.id)?'p_'+crypto.randomUUID():p.id};target.purposes.push(existing);}purposeMap.set(c.id+':'+p.id,existing.id);});});}
+ const oldCats=JSON.parse(JSON.stringify(categorySettings())),maps={expense:new Map(),income:new Map()},purposes={expense:new Map(),income:new Map()},cats={expense:[],income:[]};
+ for(const type of ['expense','income']){
+  cats[type]=mode==='replace'?importedCats[type].map(c=>({...c})):oldCats[type].map(c=>({...c}));
+  if(mode==='replace')continue;
+  const original=cats[type].slice(),incoming=importedCats[type],matched=new Set();
+  const incomingIds=new Set(incoming.map(c=>c.id));
+  for(const c of incoming){
+   let target=original.find(x=>x.id===c.id);
+   if(!target&&incoming.filter(x=>x.name===c.name).length===1){
+    const byName=original.filter(x=>x.name===c.name);
+    if(byName.length===1&&!incomingIds.has(byName[0].id)&&!matched.has(byName[0].id))target=byName[0];
+   }
+   if(!target){target={...c,purposes:[]};cats[type].push(target);}
+   matched.add(target.id);maps[type].set(c.id,target.id);
+   target.purposes=target.purposes||[];
+   for(const p of c.purposes||[]){
+    let existing=target.purposes.find(x=>x.id===p.id&&x.name===p.name)||target.purposes.find(x=>x.name===p.name);
+    if(!existing){existing={...p,id:target.purposes.some(x=>x.id===p.id)?'p_'+crypto.randomUUID():p.id};target.purposes.push(existing);}
+    purposes[type].set(c.id+':'+p.id,existing.id);
+   }
+  }
+ }
+ const idMap=maps.expense;
  const incomingBudgets=validatedBudgets(data.budgets,importedCats.expense),nextBudgets=mode==='replace'?incomingBudgets:{...budgets};
  if(mode!=='replace')for(const [month,b] of Object.entries(incomingBudgets))if(!nextBudgets[month])nextBudgets[month]=Object.fromEntries(Object.entries(b).map(([k,v])=>[k==='total'?k:(idMap.get(k)||k),v]));
- const prepared=input.map(r=>{const clone={...r,cat:idMap.get(r.cat)||r.cat,purposeId:purposeMap.get(r.cat+':'+r.purposeId)||r.purposeId||''};const allowed=clone.type==='income'?cats.income:cats.expense;if(!allowed.some(c=>c.id===clone.cat))clone.cat=allowed[allowed.length-1].id;
+ const prepared=input.map(r=>{const type=r?.type==='income'?'income':'expense';const clone={...r,cat:maps[type].get(r?.cat)||r?.cat,purposeId:purposes[type].get(r?.cat+':'+r?.purposeId)||r?.purposeId||''};const allowed=cats[type];if(!allowed.some(c=>c.id===clone.cat))clone.cat=allowed[allowed.length-1].id;
  // Validate without changing the live categories.
  const validation=normalize({...clone,cat:(clone.type==='income'?INCOME_CATS:CATS)[0].id});return {...validation,cat:clone.cat,receipts:cleanRefs(r.receipts)};});
  const nextRows=mode==='replace'?[]:rows.slice(),counts=new Map(),seen=new Map(),fp=r=>JSON.stringify([dayKey(r.ts),cents(r.amt),r.note,r.type]),added=[];
